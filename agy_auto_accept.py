@@ -3,16 +3,23 @@
 Por que existe:
 Herdr no detecta el prompt de permisos de AGY como estado "blocked", ya que
 el manifiesto de Herdr busca patrones en ingles como "requesting permission for:",
-mientras que AGY despliega un selector interactivo tipo:
+mientras que AGY despliega selectores interactivos tipo:
     Allow creation of this file?
     > 1. Yes, allow creation
       2. No, deny creation
     ...
     esc to cancel
 
+o bien (sin "esc to cancel"):
+      shift+tab to auto-approve file edits
+    Accept this file edit?
+    > 1. Yes, accept this change
+      2. No, reject this change
+
 Este script monitorea el panel asignado (o detecta automaticamente la sesion de AGY),
-analiza la salida reciente de la terminal de Herdr buscando dicho dialogo, y
-envia la tecla 'Enter' (seleccionando la opcion predeterminada "1. Yes") de forma segura.
+analiza la salida reciente de la terminal de Herdr buscando dichos dialogos, y
+envia la tecla 'Enter' (seleccionando la opcion predeterminada "1. Yes/Allow/Accept")
+de forma segura.
 
 Uso rapido:
     # Auto-detectar agente AGY:
@@ -25,6 +32,8 @@ Uso rapido:
     python agy_auto_accept.py --list
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import re
@@ -33,9 +42,38 @@ import sys
 import time
 from datetime import datetime
 
-# Regex de deteccion del dialogo interactivo de AGY
-PROMPT_YES_RE = re.compile(r">\s*1\.\s*Yes", re.IGNORECASE)
-PROMPT_ESC_RE = re.compile(r"esc to cancel", re.IGNORECASE)
+# Limpieza de secuencias ANSI (colores/formato de terminal)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+# Opcion 1 actualmente seleccionada con cursor (>, ❯, ▸, ›, ●)
+OPTION_1_RE = re.compile(
+    r"^\s*[>❯▸›●]\s*1\.\s*"
+    r"(?:Yes|Allow|Accept|Approve|Run|Proceed|Continue|"
+    r"S[ií]|Permitir|Aceptar|Aprobar|Ejecutar|Continuar)\b",
+    re.IGNORECASE,
+)
+
+# Opcion 2 tipica en dialogos de confirmacion de AGY
+OPTION_2_RE = re.compile(
+    r"^\s*2\.\s*"
+    r"(?:No|Yes|Always|Allow|Deny|Reject|Cancel|Suggest|Skip|Don'?t|Never|Ask|"
+    r"S[ií]|Siempre|Permitir|Rechazar|Denegar|Cancelar)\b",
+    re.IGNORECASE,
+)
+
+# Cualquier opcion numerada secuencial 2..99 del mismo selector
+OPTION_NUM_RE = re.compile(r"^\s*([2-9]|[1-9]\d)\.\s+\S")
+
+# Pistas habituales de pie/encabezado de los dialogos interactivos de AGY
+PROMPT_HINT_RE = re.compile(
+    r"(?:esc to cancel|shift\+tab to auto-approve|enter to (?:confirm|select))",
+    re.IGNORECASE,
+)
+
+# Ventana al final de la salida para evitar falsos positivos con el historial
+TAIL_NON_EMPTY_LINES = 35
+MAX_WRAP_LINES_PER_OPTION = 5
+MAX_LINES_AFTER_MENU = 6
 
 
 def log(msg: str) -> None:
@@ -118,7 +156,7 @@ def find_agy_pane() -> str | None:
     return agy_agents[0].get("pane_id")
 
 
-def read_pane(target: str, lines: int = 40) -> str | None:
+def read_pane(target: str, lines: int = 50) -> str | None:
     """Lee el texto reciente del panel indicado."""
     return run_herdr(["agent", "read", target, "--source", "recent", "--lines", str(lines)])
 
@@ -135,9 +173,71 @@ def get_agent(target: str) -> dict | None:
         return None
 
 
+def strip_ansi(text: str) -> str:
+    """Elimina codigos de escape ANSI de la salida de terminal."""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def detect_approval(text: str) -> dict[str, str] | None:
+    """Detecta un dialogo interactivo activo de aprobacion de AGY al final de la salida.
+
+    Devuelve un diccionario con 'question', 'option_1' y 'signature' si hay un dialogo
+    activo esperando confirmacion, o None en caso contrario.
+    """
+    cleaned = strip_ansi(text)
+    non_empty = [line.rstrip() for line in cleaned.splitlines() if line.strip()]
+    if not non_empty:
+        return None
+
+    tail = non_empty[-TAIL_NON_EMPTY_LINES:]
+
+    for idx in range(len(tail) - 1, -1, -1):
+        if not OPTION_1_RE.search(tail[idx]):
+            continue
+
+        following = tail[idx + 1 : idx + 6]
+        preceding = tail[max(0, idx - 3) : idx]
+        nearby = tail[max(0, idx - 3) : idx + 6]
+
+        has_option_2 = any(OPTION_2_RE.search(line) for line in following)
+        has_any_option_2 = any(re.match(r"^\s*2\.\s+\S", line) for line in following)
+        has_question = any(line.rstrip().endswith("?") for line in preceding)
+        has_hint = any(PROMPT_HINT_RE.search(line) for line in nearby)
+
+        if not (has_option_2 or has_hint or (has_any_option_2 and has_question)):
+            continue
+
+        end_idx = idx
+        last_num = 1
+        for j in range(idx + 1, len(tail)):
+            if j - end_idx > MAX_WRAP_LINES_PER_OPTION:
+                break
+            match = OPTION_NUM_RE.match(tail[j])
+            if match and int(match.group(1)) == last_num + 1:
+                last_num += 1
+                end_idx = j
+
+        if (len(tail) - 1 - end_idx) > MAX_LINES_AFTER_MENU:
+            continue
+
+        question = next(
+            (line.strip() for line in reversed(preceding) if line.rstrip().endswith("?")),
+            preceding[-1].strip() if preceding else "",
+        )
+        signature = "\n".join(line.strip() for line in tail[max(0, idx - 6) : end_idx + 1])
+
+        return {
+            "question": question,
+            "option_1": tail[idx].strip(),
+            "signature": signature,
+        }
+
+    return None
+
+
 def looks_like_approval(text: str) -> bool:
-    """Verifica si el contenido de la pantalla coincide con el dialogo de aprobacion de AGY."""
-    return bool(PROMPT_YES_RE.search(text) and PROMPT_ESC_RE.search(text))
+    """Verifica si el contenido de la pantalla coincide con un dialogo de aprobacion de AGY."""
+    return detect_approval(text) is not None
 
 
 def main() -> None:
@@ -154,6 +254,12 @@ def main() -> None:
         type=float,
         default=1.5,
         help="Segundos entre cada sondeo de la terminal (por defecto 1.5).",
+    )
+    parser.add_argument(
+        "--retry",
+        type=float,
+        default=5.0,
+        help="Segundos antes de reintentar Enter si el mismo dialogo sigue abierto (0 = desactivar).",
     )
     parser.add_argument(
         "--heartbeat",
@@ -185,7 +291,8 @@ def main() -> None:
 
     log(f"Iniciando vigilancia en '{target}' cada {args.interval:.1f}s. Presiona Ctrl+C para detener.")
 
-    waiting_clear = False
+    last_signature: str | None = None
+    last_sent_at = 0.0
     last_heartbeat = time.monotonic()
 
     try:
@@ -198,6 +305,8 @@ def main() -> None:
 
             if agent.get("agent") != "agy":
                 log(f"Aviso: {target} ahora aloja '{agent.get('agent')}' (se esperaba 'agy'); en pausa...")
+                last_signature = None
+                last_sent_at = 0.0
                 while True:
                     time.sleep(5)
                     agent = get_agent(target)
@@ -207,22 +316,39 @@ def main() -> None:
                 continue
 
             text = read_pane(target) or ""
-            prompted = looks_like_approval(text)
+            approval = detect_approval(text)
+            now = time.monotonic()
 
-            if prompted and not waiting_clear:
-                log(f"Dialogo de aprobacion detectado (estado Herdr: {agent.get('agent_status')}). Enviando Enter...")
-                if run_herdr(["agent", "send-keys", target, "enter"]) is not None:
-                    log("Aprobacion enviada exitosamente (Enter sobre '1. Yes').")
-                    waiting_clear = True
-            elif not prompted and waiting_clear:
-                waiting_clear = False
+            if approval is not None:
+                sig = approval["signature"]
+                is_new_prompt = sig != last_signature
+                should_retry = (
+                    not is_new_prompt
+                    and args.retry > 0
+                    and (now - last_sent_at >= args.retry)
+                )
+
+                if is_new_prompt or should_retry:
+                    reason = "Dialogo detectado" if is_new_prompt else f"Dialogo persistente ({args.retry:.1f}s), reintentando"
+                    label = approval["question"] or approval["option_1"]
+                    log(
+                        f"{reason}: '{label}' | opcion: '{approval['option_1']}' "
+                        f"(estado Herdr: {agent.get('agent_status')}). Enviando Enter..."
+                    )
+                    if run_herdr(["agent", "send-keys", target, "enter"]) is not None:
+                        log("Aprobacion enviada exitosamente (Enter).")
+                        last_signature = sig
+                        last_sent_at = now
+            elif last_signature is not None:
+                last_signature = None
+                last_sent_at = 0.0
                 log("Dialogo resuelto. Detector rearmado.")
 
-            if args.heartbeat > 0 and (time.monotonic() - last_heartbeat >= args.heartbeat):
-                last_heartbeat = time.monotonic()
+            if args.heartbeat > 0 and (now - last_heartbeat >= args.heartbeat):
+                last_heartbeat = now
                 log(
                     f"Heartbeat OK | target: {target} | estado: {agent.get('agent_status')} | "
-                    f"dialogo visible: {'SI' if prompted else 'NO'}"
+                    f"dialogo visible: {'SI' if approval else 'NO'}"
                 )
 
             time.sleep(args.interval)

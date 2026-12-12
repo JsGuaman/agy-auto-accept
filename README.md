@@ -16,13 +16,22 @@ Allow creation of this file?
 esc to cancel
 ```
 
-A diferencia de otros agentes, **Herdr** no marca a AGY en estado `"blocked"` ante este diálogo porque su analizador busca frases genéricas en inglés (por ejemplo, `requesting permission for:`). Como resultado, AGY queda a la espera de interacción manual del usuario.
+O en ediciones de archivos (donde no siempre aparece `esc to cancel`):
+
+```text
+  shift+tab to auto-approve file edits
+Accept this file edit?
+> 1. Yes, accept this change
+  2. No, reject this change
+```
+
+A diferencia de otros agentes, **Herdr** no marca a AGY en estado `"blocked"` ante estos diálogos porque su analizador busca frases genéricas en inglés (por ejemplo, `requesting permission for:`). Como resultado, AGY queda a la espera de interacción manual del usuario.
 
 **`agy-auto-accept`** resuelve este problema:
-1. Inspecciona en tiempo real la terminal del panel donde corre AGY.
-2. Reconoce mediante expresiones regulares el patrón interactivo de confirmación (`> 1. Yes` y `esc to cancel`).
+1. Inspecciona en tiempo real el final de la terminal del panel donde corre AGY (ignorando códigos ANSI y diálogos antiguos en el scrollback).
+2. Reconoce selectores interactivos de confirmación (`> 1. Yes / Allow / Accept / Approve / Run...`) acompañados por la siguiente opción numerada (`2. No / Yes / Always...`) o pistas como `esc to cancel` / `shift+tab to auto-approve`.
 3. Envía automáticamente la pulsación de tecla `Enter` a través del CLI de Herdr para autorizar la acción de forma inmediata.
-4. Mantiene un seguro interno (`waiting_clear`) para evitar pulsaciones duplicadas mientras el diálogo desaparece.
+4. Usa una firma por diálogo (`signature`) para aceptar peticiones consecutivas al instante sin duplicar pulsaciones sobre el mismo diálogo, y reintenta automáticamente tras `--retry` segundos si el diálogo sigue abierto.
 
 ---
 
@@ -122,6 +131,7 @@ python agy_auto_accept.py --heartbeat 0
 |---|---|---|
 | `--target` | `auto` | ID del panel de Herdr a vigilar (ej. `w4:p6`). Con `auto`, se detecta automáticamente. |
 | `--interval` | `1.5` | Tiempo en segundos entre cada comprobación de la pantalla de terminal. |
+| `--retry` | `5.0` | Segundos antes de reintentar `Enter` si el mismo diálogo sigue abierto (`0` para deshabilitar). |
 | `--heartbeat` | `60.0` | Intervalo en segundos para mostrar mensajes de confirmación de vida en consola (`0` para deshabilitar). |
 | `--list` | - | Imprime la tabla con todos los agentes activos en Herdr y sus pane IDs, luego finaliza. |
 | `-h`, `--help` | - | Muestra la ayuda en pantalla con todas las opciones disponibles. |
